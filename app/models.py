@@ -2,8 +2,51 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from enum import Enum
+
+
+# -- Kubernetes quantity parsing ---------------------------------------------
+#
+# Only what a storage request needs: decimal (k, M, G, ...) and binary
+# (Ki, Mi, Gi, ...) suffixes plus the milli suffix.  Anything else is treated
+# as "cannot verify" rather than guessed at.
+
+_QUANTITY_RE = re.compile(r"^([+-]?(?:\d+(?:\.\d*)?|\.\d+))([A-Za-z]*)$")
+_QUANTITY_SUFFIX: dict[str, Decimal] = {
+    "": Decimal(1),
+    "m": Decimal("0.001"),
+    "k": Decimal(10**3),
+    "M": Decimal(10**6),
+    "G": Decimal(10**9),
+    "T": Decimal(10**12),
+    "P": Decimal(10**15),
+    "E": Decimal(10**18),
+    "Ki": Decimal(2**10),
+    "Mi": Decimal(2**20),
+    "Gi": Decimal(2**30),
+    "Ti": Decimal(2**40),
+    "Pi": Decimal(2**50),
+    "Ei": Decimal(2**60),
+}
+
+
+def parse_quantity(text: str | None) -> Decimal | None:
+    """Parse a Kubernetes resource quantity (10Gi, 500M, 1.5G, 100m)."""
+    if not text:
+        return None
+    match = _QUANTITY_RE.match(str(text).strip())
+    if match is None:
+        return None
+    suffix = _QUANTITY_SUFFIX.get(match.group(2))
+    if suffix is None:
+        return None
+    try:
+        return Decimal(match.group(1)) * suffix
+    except InvalidOperation:
+        return None
 
 
 class PodState(str, Enum):
@@ -113,6 +156,217 @@ class NodeInfo:
     unschedulable: bool
     ready: bool
     pod_count: int = 0
+
+
+# -- persistent volume hand-back ---------------------------------------------
+
+
+class RebindState(str, Enum):
+    """Where a PV hand-back stands.
+
+    ``BLOCKED`` and ``READY`` belong to the review step; everything from
+    ``PENDING`` on is decided by a fresh read of the PV and the target PVC.
+    """
+
+    BLOCKED = "blocked"
+    READY = "ready"
+    STALE = "stale"
+    CONFLICT = "conflict"
+    PENDING = "pending"
+    BOUND = "bound"
+    TARGET_GONE = "target_gone"
+    ERROR = "error"
+
+    @property
+    def label(self) -> str:
+        return {
+            RebindState.BLOCKED: "校验未通过",
+            RebindState.READY: "可交接",
+            RebindState.STALE: "需要重新核对",
+            RebindState.CONFLICT: "条件更新冲突",
+            RebindState.PENDING: "待绑定",
+            RebindState.BOUND: "已绑定",
+            RebindState.TARGET_GONE: "目标已消失",
+            RebindState.ERROR: "接口失败",
+        }[self]
+
+    @property
+    def tone(self) -> str:
+        return {
+            RebindState.BLOCKED: "danger",
+            RebindState.READY: "info",
+            RebindState.STALE: "warn",
+            RebindState.CONFLICT: "danger",
+            RebindState.PENDING: "warn",
+            RebindState.BOUND: "ok",
+            RebindState.TARGET_GONE: "danger",
+            RebindState.ERROR: "danger",
+        }[self]
+
+
+@dataclass
+class ClaimRef:
+    """The claim reference recorded on a PersistentVolume."""
+
+    namespace: str
+    name: str
+    uid: str = ""
+
+    @property
+    def display(self) -> str:
+        return f"{self.namespace}/{self.name}"
+
+    @property
+    def short_uid(self) -> str:
+        return self.uid[:8] if self.uid else "（无）"
+
+
+@dataclass
+class PVInfo:
+    """Read-only snapshot of a PersistentVolume, shaped for the review page."""
+
+    name: str
+    uid: str
+    phase: str = ""
+    reclaim_policy: str = ""
+    storage_class: str = ""
+    volume_mode: str = ""
+    capacity: str = ""
+    capacity_bytes: int | None = None
+    access_modes: list[str] = field(default_factory=list)
+    claim_ref: ClaimRef | None = None
+    resource_version: str = ""
+    source: str = ""
+    message: str = ""
+
+    @property
+    def short_uid(self) -> str:
+        return self.uid[:8]
+
+    @property
+    def filesystem(self) -> bool:
+        return self.volume_mode in ("", "Filesystem")
+
+    @property
+    def has_storage_class(self) -> bool:
+        return bool(self.storage_class)
+
+    @property
+    def eligible_reclaim(self) -> bool:
+        return self.reclaim_policy == "Retain"
+
+    @property
+    def released(self) -> bool:
+        return self.phase == "Released"
+
+    @property
+    def capacity_text(self) -> str:
+        return self.capacity or "未知"
+
+
+@dataclass
+class PVCInfo:
+    """Read-only snapshot of a PersistentVolumeClaim."""
+
+    name: str
+    namespace: str
+    uid: str
+    phase: str = ""
+    storage_class: str = ""
+    volume_mode: str = ""
+    volume_name: str = ""
+    requested: str = ""
+    requested_bytes: int | None = None
+    access_modes: list[str] = field(default_factory=list)
+    resource_version: str = ""
+    terminating: bool = False
+
+    @property
+    def key(self) -> str:
+        return f"{self.namespace}/{self.name}"
+
+    @property
+    def short_uid(self) -> str:
+        return self.uid[:8]
+
+    @property
+    def filesystem(self) -> bool:
+        return self.volume_mode in ("", "Filesystem")
+
+    @property
+    def pending(self) -> bool:
+        return self.phase == "Pending"
+
+
+@dataclass
+class RebindCheck:
+    """One line of the preflight checklist."""
+
+    key: str
+    label: str
+    ok: bool
+    detail: str = ""
+
+
+@dataclass
+class RebindAttempt:
+    """A reviewed hand-back of one volume to one claim.
+
+    The attempt keeps the identity snapshot taken when the operator reviewed
+    it.  Confirmation re-reads the cluster and refuses to write when any of
+    those identities changed, so a stale page can never move a volume that
+    now belongs to someone else.
+    """
+
+    attempt_id: str
+    pv_name: str
+    namespace: str
+    pvc_name: str
+    pv_uid: str = ""
+    old_claim: ClaimRef | None = None
+    target_uid: str = ""
+    checks: list[RebindCheck] = field(default_factory=list)
+    state: RebindState = RebindState.BLOCKED
+    message: str = ""
+    pv_snapshot: PVInfo | None = None
+    pvc_snapshot: PVCInfo | None = None
+    live_pv: PVInfo | None = None
+    live_pvc: PVCInfo | None = None
+    patched_at: str | None = None
+    created_at: str = ""
+    updated_at: str = ""
+
+    @property
+    def pv(self) -> PVInfo | None:
+        return self.live_pv or self.pv_snapshot
+
+    @property
+    def pvc(self) -> PVCInfo | None:
+        return self.live_pvc or self.pvc_snapshot
+
+    @property
+    def checks_passed(self) -> bool:
+        return bool(self.checks) and all(check.ok for check in self.checks)
+
+    @property
+    def failed_checks(self) -> list[RebindCheck]:
+        return [check for check in self.checks if not check.ok]
+
+    @property
+    def patched(self) -> bool:
+        return self.patched_at is not None
+
+    @property
+    def can_confirm(self) -> bool:
+        return self.state is RebindState.READY and not self.patched
+
+    @property
+    def old_claim_display(self) -> str:
+        return self.old_claim.display if self.old_claim else "（无引用）"
+
+    @property
+    def target_display(self) -> str:
+        return f"{self.namespace}/{self.pvc_name}"
 
 
 @dataclass

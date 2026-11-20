@@ -11,6 +11,7 @@ import uvicorn
 
 from app.drain import DrainManager
 from app.kube import KubeClient
+from app.rebind import RebindManager
 
 
 def _free_port() -> int:
@@ -51,6 +52,11 @@ def kube(simulator_url):
 @pytest.fixture()
 def manager(kube):
     return DrainManager(kube)
+
+
+@pytest.fixture()
+def rebinder(kube):
+    return RebindManager(kube)
 
 
 @pytest.fixture()

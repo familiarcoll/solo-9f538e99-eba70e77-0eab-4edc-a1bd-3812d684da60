@@ -47,6 +47,8 @@
       <div class="row">
         <button class="primary" onclick="act('/api/sim/reset', {})">恢复初始状态</button>
         <button onclick="act('/api/sim/pods/exit-terminating', {})">让所有待退出 Pod 退出</button>
+        <button onclick="act('/api/sim/persistentvolumes/pv-cache-data/advance', {})">推进卷绑定（控制器）</button>
+        <button onclick="act('/api/sim/volumes/reset', {})">恢复卷场景</button>
         <span class="hint">排空操作请在值班台页面进行；这里用于调整演练条件。</span>
       </div>
     </section>
@@ -63,6 +65,24 @@
         <tbody id="pods"></tbody>
       </table>
       <p class="hint">“同名替换”会删除当前对象并以同名新 UID 重建，用于演练驱逐与重建之间的竞争。</p>
+    </section>
+
+    <section class="panel">
+      <h2>PersistentVolume</h2>
+      <table>
+        <thead><tr><th>卷</th><th>状态</th><th>回收</th><th>容量 / 模式</th><th>claimRef</th><th>演练操作</th></tr></thead>
+        <tbody id="volumes"></tbody>
+      </table>
+      <p class="hint">“同名重建”会以同名新 UID 重建卷；“推进绑定”扮演控制器，把已写回 claimRef 的 Pending 申请绑定好。</p>
+    </section>
+
+    <section class="panel">
+      <h2>PersistentVolumeClaim</h2>
+      <table>
+        <thead><tr><th>申请</th><th>状态</th><th>指定卷</th><th>申请容量 / 模式</th><th>演练操作</th></tr></thead>
+        <tbody id="claims"></tbody>
+      </table>
+      <p class="hint">“同名重建”会以同名新 UID 重建申请，模拟 StatefulSet 重建后申请了同一块原盘。</p>
     </section>
 
     <section class="panel">
@@ -121,6 +141,35 @@ async function load() {
       </div></td>
     </tr>`;
   }).join('');
+
+  document.getElementById('volumes').innerHTML = state.volumes.map(v => {
+    const claim = v.claim ? `<span class="mono">${v.claim}</span><div class="hint mono">UID ${(v.claim_uid || '').slice(0,8) || '—'}</div>` : '<span class="muted">无</span>';
+    return `<tr>
+      <td class="mono">${v.name}<div class="hint mono">UID ${v.uid.slice(0,8)}</div></td>
+      <td>${v.phase === 'Bound' ? badge('Bound','ok') : (v.phase === 'Released' ? badge('Released','warn') : badge(v.phase,'info'))}</td>
+      <td>${v.reclaim_policy}</td>
+      <td class="small mono">${v.capacity}<div class="hint">${v.access_modes.join('、')}</div></td>
+      <td class="small">${claim}</td>
+      <td><div class="row">
+        <button onclick="act('/api/sim/persistentvolumes/${v.name}/advance', {})">推进绑定</button>
+        <button onclick="act('/api/sim/volumes/${v.name}/recreate', {})">同名重建卷</button>
+      </div></td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="6" class="muted">无卷</td></tr>';
+
+  document.getElementById('claims').innerHTML = state.claims.map(c => {
+    const id = c.namespace + '/' + c.name;
+    return `<tr>
+      <td class="mono">${id}<div class="hint mono">UID ${c.uid.slice(0,8)}</div></td>
+      <td>${c.phase === 'Bound' ? badge('Bound','ok') : badge(c.phase,'warn')}</td>
+      <td class="mono small">${c.volume_name || '—'}</td>
+      <td class="small mono">${c.requested}<div class="hint">${c.access_modes.join('、')}</div></td>
+      <td><div class="row">
+        <button onclick="act('/api/sim/claims/${id}/replace', {volumeName: '${c.volume_name}'})">同名重建申请</button>
+        <button onclick="act('/api/sim/claims/${id}/delete', {})">删除</button>
+      </div></td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="5" class="muted">无申请</td></tr>';
 
   document.getElementById('budgets').innerHTML = state.budgets.map(b => {
     const id = b.namespace + '/' + b.name;

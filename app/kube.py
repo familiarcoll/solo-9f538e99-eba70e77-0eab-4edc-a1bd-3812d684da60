@@ -24,7 +24,15 @@ from pathlib import Path
 from kubernetes import client, config
 from kubernetes.client.rest import ApiException
 
-from .models import NodeInfo, Pod, PodBudget
+from .models import (
+    ClaimRef,
+    NodeInfo,
+    Pod,
+    PodBudget,
+    PVCInfo,
+    PVInfo,
+    parse_quantity,
+)
 
 
 class KubeError(RuntimeError):
@@ -37,6 +45,14 @@ class EvictionBlocked(Exception):
 
 class EvictionConflict(Exception):
     """The pod object changed or vanished between listing and evicting."""
+
+
+class UpdateConflict(KubeError):
+    """A conditional write was rejected because the object changed."""
+
+    def __init__(self, message: str, resource: str = ""):
+        self.resource = resource
+        super().__init__(message)
 
 
 def _controller_kind(pod: client.V1Pod) -> str:
@@ -114,6 +130,104 @@ def pods_matching_budgets(
         # still refuse the eviction; only it has the authoritative numbers.
         matched.append(_budget_from_pdb(pdb))
     return matched
+
+
+def _not_found(exc: ApiException) -> bool:
+    if exc.status == 404:
+        return True
+    body = exc.body
+    if isinstance(body, bytes):
+        try:
+            body = body.decode()
+        except UnicodeDecodeError:
+            return False
+    return isinstance(body, str) and '"reason":"NotFound"' in body.replace(" ", "")
+
+
+def _is_conflict(exc: ApiException) -> bool:
+    """409/422 is how the API server reports a failed conditional update."""
+    if exc.status == 409:
+        return True
+    return exc.status == 422 and "modified" in _status_message(exc).lower()
+
+
+def _pv_source(spec: client.V1PersistentVolumeSpec) -> str:
+    """A short description of where the bytes live (csi driver, nfs, ...)."""
+    if spec.csi is not None:
+        return f"CSI {spec.csi.driver or ''}".strip()
+    for name in (
+        "host_path",
+        "nfs",
+        "local",
+        "iscsi",
+        "rbd",
+        "cephfs",
+        "aws_elastic_block_store",
+        "gce_persistent_disk",
+        "azure_disk",
+        "azure_file",
+        "vsphere_volume",
+        "fc",
+        "flex_volume",
+        "glusterfs",
+    ):
+        if getattr(spec, name, None) is not None:
+            return name.replace("_", " ")
+    return ""
+
+
+def _claim_ref(ref: client.V1ObjectReference | None) -> ClaimRef | None:
+    if ref is None or not ref.name:
+        return None
+    return ClaimRef(
+        namespace=ref.namespace or "",
+        name=ref.name,
+        uid=ref.uid or "",
+    )
+
+
+def _pv_info(pv: client.V1PersistentVolume) -> PVInfo:
+    spec = pv.spec
+    status = pv.status
+    capacity_value = (spec.capacity or {}).get("storage", "") if spec.capacity else ""
+    quantity = parse_quantity(capacity_value)
+    return PVInfo(
+        name=pv.metadata.name,
+        uid=pv.metadata.uid or "",
+        phase=(status.phase or "") if status else "",
+        reclaim_policy=spec.persistent_volume_reclaim_policy or "",
+        storage_class=spec.storage_class_name or "",
+        volume_mode=spec.volume_mode or "",
+        capacity=capacity_value,
+        capacity_bytes=int(quantity) if quantity is not None else None,
+        access_modes=list(spec.access_modes or []),
+        claim_ref=_claim_ref(spec.claim_ref),
+        resource_version=pv.metadata.resource_version or "",
+        source=_pv_source(spec),
+        message=(status.message or "") if status else "",
+    )
+
+
+def _pvc_info(pvc: client.V1PersistentVolumeClaim) -> PVCInfo:
+    spec = pvc.spec
+    status = pvc.status
+    requests = (spec.resources.requests or {}) if spec.resources else {}
+    requested = requests.get("storage", "")
+    quantity = parse_quantity(requested)
+    return PVCInfo(
+        name=pvc.metadata.name,
+        namespace=pvc.metadata.namespace or "",
+        uid=pvc.metadata.uid or "",
+        phase=(status.phase or "") if status else "",
+        storage_class=spec.storage_class_name or "",
+        volume_mode=spec.volume_mode or "",
+        volume_name=spec.volume_name or "",
+        requested=requested,
+        requested_bytes=int(quantity) if quantity is not None else None,
+        access_modes=list(spec.access_modes or []),
+        resource_version=pvc.metadata.resource_version or "",
+        terminating=pvc.metadata.deletion_timestamp is not None,
+    )
 
 
 def _status_message(exc: ApiException) -> str:
@@ -305,6 +419,129 @@ class KubeClient:
             return self.policy.list_pod_disruption_budget_for_all_namespaces().items
         except ApiException as exc:
             raise KubeError(f"读取 PDB 失败: {exc.status} {exc.reason}") from exc
+
+    # -- persistent volumes -------------------------------------------------
+    def list_volumes(self) -> list[PVInfo]:
+        try:
+            return [self._to_pv(pv) for pv in self.core.list_persistent_volume().items]
+        except ApiException as exc:
+            raise KubeError(
+                f"读取 PersistentVolume 失败: {exc.status} {_status_message(exc)}"
+            ) from exc
+
+    @staticmethod
+    def _to_pv(pv: client.V1PersistentVolume) -> PVInfo:
+        return _pv_info(pv)
+
+    def get_volume(self, name: str) -> PVInfo | None:
+        try:
+            return self._to_pv(self.core.read_persistent_volume(name))
+        except ApiException as exc:
+            if _not_found(exc):
+                return None
+            raise KubeError(
+                f"读取 PersistentVolume {name} 失败: {exc.status} {_status_message(exc)}"
+            ) from exc
+
+    @staticmethod
+    def _to_pvc(pvc: client.V1PersistentVolumeClaim) -> PVCInfo:
+        return _pvc_info(pvc)
+
+    def get_claim(self, namespace: str, name: str) -> PVCInfo | None:
+        """Read one PVC; ``None`` means it does not exist (anymore)."""
+        try:
+            return self._to_pvc(
+                self.core.read_namespaced_persistent_volume_claim(name, namespace)
+            )
+        except ApiException as exc:
+            if _not_found(exc):
+                return None
+            raise KubeError(
+                f"读取 PVC {namespace}/{name} 失败: {exc.status} {_status_message(exc)}"
+            ) from exc
+
+    def list_claims(self) -> list[PVCInfo]:
+        items: list[client.V1PersistentVolumeClaim] = []
+        token: str | None = None
+        try:
+            while True:
+                page = self.core.list_persistent_volume_claim_for_all_namespaces(
+                    limit=500, _continue=token
+                )
+                items.extend(page.items or [])
+                token = page.metadata._continue if page.metadata else None
+                if not token:
+                    break
+        except ApiException as exc:
+            raise KubeError(
+                f"读取 PVC 失败: {exc.status} {_status_message(exc)}"
+            ) from exc
+        return [self._to_pvc(pvc) for pvc in items]
+
+    def bind_volume(
+        self,
+        pv_name: str,
+        *,
+        expected_pv_uid: str,
+        expected_resource_version: str,
+        claim_namespace: str,
+        claim_name: str,
+        claim_uid: str,
+    ) -> PVInfo:
+        """Atomically hand a Released volume to a new claim.
+
+        The write is a ``replace`` carrying the resourceVersion that was read
+        during the preflight check, so the API server rejects it with 409 if
+        anything changed in between.  Only ``spec.claimRef`` is touched; every
+        other field of the volume (capacity, access modes, class, the disk
+        handle itself, labels and annotations) is sent back unchanged.
+        """
+        try:
+            live = self.core.read_persistent_volume(pv_name)
+        except ApiException as exc:
+            if _not_found(exc):
+                raise UpdateConflict(f"PersistentVolume {pv_name} 已不存在", pv_name) from exc
+            raise KubeError(
+                f"读取 PersistentVolume {pv_name} 失败: {exc.status} "
+                f"{_status_message(exc)}"
+            ) from exc
+        # A second identity check right before the write narrows the window
+        # between review and confirmation.  The resourceVersion precondition
+        # on the write itself closes the rest.
+        if live.metadata.uid != expected_pv_uid:
+            raise UpdateConflict(
+                f"PersistentVolume {pv_name} 的 UID 已变化"
+                f"（{expected_pv_uid[:8]} → {(live.metadata.uid or '')[:8]}）",
+                pv_name,
+            )
+        if (live.metadata.resource_version or "") != expected_resource_version:
+            raise UpdateConflict(
+                f"PersistentVolume {pv_name} 在回查后被修改"
+                f"（resourceVersion {expected_resource_version} → "
+                f"{live.metadata.resource_version}），请重新核对",
+                pv_name,
+            )
+        live.spec.claim_ref = client.V1ObjectReference(
+            api_version="v1",
+            kind="PersistentVolumeClaim",
+            namespace=claim_namespace,
+            name=claim_name,
+            uid=claim_uid,
+        )
+        live.metadata.resource_version = expected_resource_version
+        try:
+            updated = self.core.replace_persistent_volume(pv_name, live)
+        except ApiException as exc:
+            if _is_conflict(exc):
+                raise UpdateConflict(
+                    f"PersistentVolume {pv_name} 条件更新冲突：{_status_message(exc)}",
+                    pv_name,
+                ) from exc
+            raise KubeError(
+                f"交接 PersistentVolume {pv_name} 失败: {exc.status} "
+                f"{_status_message(exc)}"
+            ) from exc
+        return self._to_pv(updated)
 
     # -- writes ------------------------------------------------------------
     def cordon(self, node: str) -> None:

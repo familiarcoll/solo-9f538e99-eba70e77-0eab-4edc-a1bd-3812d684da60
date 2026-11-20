@@ -10,6 +10,10 @@
   <header class="topbar">
     <h1>🛠 {{ title }}</h1>
     <span class="hint">封锁 → 列 Pod → 按 UID 驱逐 → 复核下线</span>
+    <nav class="nav">
+      <a href="/">节点排空</a>
+      <a href="/rebind">卷接回</a>
+    </nav>
     <span class="spacer"></span>
     {% if simulator_url %}<a class="button" href="{{ simulator_url }}" target="_blank" rel="noreferrer">打开演练控制台</a>{% endif %}
   </header>

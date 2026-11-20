@@ -1,0 +1,119 @@
+{% extends "base.html" %}
+{% block content %}
+{% if error %}
+  <div class="alert error"><strong>操作失败：</strong>{{ error }}</div>
+{% endif %}
+
+<section class="panel">
+  <div class="row-split">
+    <h2>重建的 StatefulSet 接回原盘</h2>
+    <span class="muted small">只处理 Retain、Released 且原 PVC 已删除的卷。</span>
+  </div>
+  <form method="post" action="/rebind" class="rebind-form">
+    <label>
+      <span>PersistentVolume</span>
+      <input type="text" name="pv" list="pv-names" placeholder="例如 pvc-9f2c…" required>
+    </label>
+    <label>
+      <span>新 PVC 命名空间</span>
+      <input type="text" name="namespace" list="claim-namespaces" placeholder="shop" required>
+    </label>
+    <label>
+      <span>新 PVC 名称</span>
+      <input type="text" name="pvc" list="claim-names" placeholder="data-cache-0" required>
+    </label>
+    <button class="primary" type="submit">查看并校验</button>
+  </form>
+  <p class="small muted" style="margin-bottom:0">
+    只读取集群并给出校验清单，不会改动任何对象。确认交接时才会通过 Kubernetes API 回查并重新校验。
+  </p>
+  <datalist id="pv-names">
+    {% for v in volumes %}<option value="{{ v.name }}">{{ v.phase }} · {{ v.capacity_text }}</option>{% endfor %}
+  </datalist>
+  <datalist id="claim-namespaces">
+    {% for c in claims %}<option value="{{ c.namespace }}"></option>{% endfor %}
+  </datalist>
+  <datalist id="claim-names">
+    {% for c in claims %}<option value="{{ c.name }}">{{ c.namespace }} · {{ c.phase }}</option>{% endfor %}
+  </datalist>
+</section>
+
+<section class="panel">
+  <h3>PersistentVolume（当前状态）</h3>
+  {% if volumes %}
+    <table>
+      <thead>
+        <tr><th>卷</th><th>状态</th><th>回收策略</th><th>StorageClass</th><th>容量</th><th>访问模式</th><th>当前 claimRef</th></tr>
+      </thead>
+      <tbody>
+        {% for v in volumes %}
+          <tr>
+            <td class="mono">{{ v.name }}<div class="small muted">UID {{ v.short_uid }}</div></td>
+            <td><span class="badge {{ 'warn' if v.released else 'neutral' }}">{{ v.phase or '未知' }}</span></td>
+            <td><span class="badge {{ 'ok' if v.eligible_reclaim else 'neutral' }}">{{ v.reclaim_policy or '—' }}</span></td>
+            <td class="small">{{ v.storage_class or '—' }}</td>
+            <td class="small mono">{{ v.capacity_text }}</td>
+            <td class="small">{{ v.access_modes|join('、') or '—' }}</td>
+            <td class="small">
+              {% if v.claim_ref %}
+                <span class="mono">{{ v.claim_ref.display }}</span>
+                <div class="small muted">UID {{ v.claim_ref.short_uid }}</div>
+              {% else %}
+                <span class="muted">无</span>
+              {% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <p class="muted">集群中没有 PersistentVolume。</p>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <h3>新申请候选（Pending 且指定卷）</h3>
+  {% if claims %}
+    <table>
+      <thead><tr><th>命名空间 / 名称</th><th>状态</th><th>指定卷</th><th>StorageClass</th><th>申请容量</th><th>访问模式</th></tr></thead>
+      <tbody>
+        {% for c in claims %}
+          <tr>
+            <td class="mono">{{ c.namespace }}/{{ c.name }}<div class="small muted">UID {{ c.short_uid }}</div></td>
+            <td><span class="badge {{ 'warn' if c.pending else 'neutral' }}">{{ c.phase or '未知' }}</span></td>
+            <td class="mono small">{{ c.volume_name or '—' }}</td>
+            <td class="small">{{ c.storage_class or '—' }}</td>
+            <td class="small mono">{{ c.requested or '—' }}</td>
+            <td class="small">{{ c.access_modes|join('、') or '—' }}</td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <p class="muted">没有 PersistentVolumeClaim。</p>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <h2>交接记录</h2>
+  {% if attempts %}
+    <table>
+      <thead><tr><th>卷</th><th>目标 PVC</th><th>状态</th><th>说明</th><th>更新时间</th><th></th></tr></thead>
+      <tbody>
+        {% for a in attempts %}
+          <tr>
+            <td class="mono">{{ a.pv_name }}</td>
+            <td class="mono">{{ a.target_display }}</td>
+            <td><span class="badge {{ a.state.tone }}">{{ a.state.label }}</span></td>
+            <td class="small muted">{{ a.message }}</td>
+            <td class="small muted mono">{{ a.updated_at }}</td>
+            <td><a href="/rebind/{{ a.attempt_id }}">详情</a></td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <p class="muted">还没有交接记录。</p>
+  {% endif %}
+</section>
+{% endblock %}

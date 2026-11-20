@@ -1,0 +1,139 @@
+{% extends "base.html" %}
+{% block content %}
+{% if error %}
+  <div class="alert error"><strong>操作失败：</strong>{{ error }}</div>
+{% endif %}
+
+<section class="panel">
+  <div class="row-split">
+    <h2>接回原盘：<span class="mono">{{ attempt.pv_name }}</span> → <span class="mono">{{ attempt.target_display }}</span></h2>
+    <span class="badge {{ attempt.state.tone }}">{{ attempt.state.label }}</span>
+  </div>
+  <p class="small muted">
+    交接记录 <span class="mono">{{ attempt.attempt_id }}</span> ·
+    创建 {{ attempt.created_at }} · 更新 {{ attempt.updated_at }}
+    {% if attempt.patched_at %}<br>写入 claimRef 于 {{ attempt.patched_at }}{% endif %}
+  </p>
+
+  {% if attempt.state.value == 'bound' %}
+    <div class="alert ok"><strong>已绑定。</strong>{{ attempt.message }}</div>
+  {% elif attempt.state.value == 'pending' %}
+    <div class="alert warn"><strong>待绑定。</strong>{{ attempt.message }}</div>
+  {% elif attempt.state.value == 'ready' %}
+    <div class="alert info"><strong>校验通过，等待确认。</strong>{{ attempt.message }}</div>
+  {% elif attempt.state.value in ('stale', 'conflict') %}
+    <div class="alert warn"><strong>{{ attempt.state.label }}。</strong>{{ attempt.message }}</div>
+  {% elif attempt.state.value == 'target_gone' %}
+    <div class="alert error"><strong>目标已消失。</strong>{{ attempt.message }}</div>
+  {% elif attempt.state.value == 'error' %}
+    <div class="alert error"><strong>接口失败。</strong>{{ attempt.message }}</div>
+  {% else %}
+    <div class="alert error"><strong>校验未通过。</strong>{{ attempt.message }}</div>
+  {% endif %}
+
+  {% if attempt.patched and attempt.state.value != 'bound' %}
+    <div class="actions">
+      <form method="post" action="/rebind/{{ attempt.attempt_id }}/recheck">
+        <button class="ghost" type="submit">重新回查绑定状态</button>
+      </form>
+    </div>
+  {% elif not attempt.patched %}
+    <div class="actions">
+      {% if attempt.can_confirm %}
+        <form method="post" action="/rebind/{{ attempt.attempt_id }}/confirm"
+              onsubmit="return confirm('确认把卷 {{ attempt.pv_name }} 交给 {{ attempt.target_display }}（UID {{ attempt.target_uid[:8] }}）？系统会先回查并重新校验。');">
+          <button class="primary" type="submit">确认交接（回查并重新校验）</button>
+        </form>
+      {% endif %}
+      <a class="button ghost" href="/rebind">重新核对 / 换目标</a>
+    </div>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <h3>校验清单</h3>
+  <table>
+    <thead><tr><th>检查项</th><th>结果</th><th>说明</th></tr></thead>
+    <tbody>
+      {% for check in attempt.checks %}
+        <tr>
+          <td>{{ check.label }}</td>
+          <td>
+            {% if check.ok %}
+              <span class="badge ok">通过</span>
+            {% else %}
+              <span class="badge danger">未通过</span>
+            {% endif %}
+          </td>
+          <td class="small muted">{{ check.detail }}</td>
+        </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section class="panel">
+  <h3>卷与新申请</h3>
+  {% set pv = attempt.pv %}
+  {% set pvc = attempt.pvc %}
+  <div class="grid rebind-id">
+    <div class="stat">
+      <div class="cap">PersistentVolume</div>
+      <div class="mono">{{ attempt.pv_name }}</div>
+      <div class="small muted">卷 UID <span class="mono">{{ attempt.pv_uid or '—' }}</span></div>
+      <div class="small muted">状态 {{ pv.phase if pv else '已消失' }} · 回收 {{ pv.reclaim_policy if pv else '—' }}</div>
+      <div class="small muted">容量 {{ pv.capacity_text if pv else '—' }} · {{ pv.access_modes|join('、') if pv and pv.access_modes else '—' }}</div>
+    </div>
+    <div class="stat">
+      <div class="cap">原申请（卷上 claimRef）</div>
+      <div class="mono">{{ attempt.old_claim_display }}</div>
+      <div class="small muted">原 PVC UID <span class="mono">{{ attempt.old_claim.short_uid if attempt.old_claim else '（无）' }}</span></div>
+      <div class="small muted">已删除后才允许重新交接</div>
+    </div>
+    <div class="stat">
+      <div class="cap">新申请</div>
+      <div class="mono">{{ attempt.target_display }}</div>
+      <div class="small muted">新 PVC UID <span class="mono">{{ attempt.target_uid or '—' }}</span></div>
+      <div class="small muted">状态 {{ pvc.phase if pvc else '已消失' }} · 指定卷 {{ pvc.volume_name if pvc else '—' }}</div>
+      <div class="small muted">申请 {{ pvc.requested if pvc else '—' }} · {{ pvc.access_modes|join('、') if pvc and pvc.access_modes else '—' }}</div>
+    </div>
+  </div>
+  <p class="small muted" style="margin-bottom:0">
+    确认时先通过 Kubernetes API 回查卷和该 UID 的新申请；卷或目标 UID 变化、原归属变化、或条件更新冲突都会停止并提示重新核对。
+    写入只替换 claimRef，卷的其他字段和数据保持不变。
+  </p>
+</section>
+
+{% if attempt.patched %}
+<section class="panel">
+  <h3>绑定判定</h3>
+  {% set pv = attempt.pv %}
+  {% set pvc = attempt.pvc %}
+  <table>
+    <thead><tr><th>对象</th><th>当前状态</th><th>指向</th></tr></thead>
+    <tbody>
+      <tr>
+        <td class="mono">PV {{ attempt.pv_name }}</td>
+        <td><span class="badge {{ 'ok' if pv and pv.phase == 'Bound' else 'warn' }}">{{ pv.phase if pv else '已消失' }}</span></td>
+        <td class="small mono">
+          {% if pv and pv.claim_ref %}
+            {{ pv.claim_ref.display }}（UID {{ pv.claim_ref.short_uid }}）
+          {% else %}
+            <span class="muted">无引用</span>
+          {% endif %}
+        </td>
+      </tr>
+      <tr>
+        <td class="mono">PVC {{ attempt.target_display }}</td>
+        <td><span class="badge {{ 'ok' if pvc and pvc.phase == 'Bound' else 'warn' }}">{{ pvc.phase if pvc else '已消失' }}</span></td>
+        <td class="small mono">{{ pvc.volume_name if pvc and pvc.volume_name else '—' }}</td>
+      </tr>
+    </tbody>
+  </table>
+  <p class="small muted" style="margin-bottom:0">
+    只有回查 PV 与该 UID 的 PVC 都是 Bound 且互相指向时，页面才显示“已绑定”。
+    控制器尚未完成时显示“待绑定”；目标消失或 API 失败会给出原因。
+  </p>
+</section>
+{% endif %}
+{% endblock %}
